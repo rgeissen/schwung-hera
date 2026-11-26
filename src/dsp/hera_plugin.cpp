@@ -149,6 +149,16 @@ struct HeraVoiceState {
     int vcaType;
     int pwmMod;
 
+    /* Modulation, live (read by get_param("live_mod")): the note-on count
+     * when the voice started (the newest sounding voice has the highest);
+     * where its last rendered sample had the cutoff, as the vcf_cutoff knob
+     * (0..1: the knob plus the envelope, LFO, key follow and bend octaves at
+     * 12/200 of the knob an octave), and the pulse width the DCO got, as the
+     * pwm_depth knob (0..1: the knob, times the LFO or envelope) */
+    unsigned live_age = 0;
+    bool live_ok = false;   /* rendered since its note-on */
+    float live_cutoff = 0.0f, live_pwm = 0.0f;
+
     HeraVoiceState() : active(false), note(-1), frequency(440.0f),
                        velocity(0.0f), pitchBendFactor(1.0f),
                        vcaType(kHeraVCATypeEnvelope), pwmMod(kHeraPWMManual) {
@@ -329,6 +339,7 @@ typedef struct {
     float pitchFactor;
     int vcaType;
     int lfoMode;
+    unsigned live_starts = 0;   /* voices started so far: each voice's live_age */
 
     /* Shared buffers for rendering */
     float lfoBuffer[MAX_BLOCK_SIZE];
@@ -632,6 +643,8 @@ static void note_on(hera_instance_t *inst, int note, float velocity) {
     HeraVoiceState &voice = inst->voices[vi];
 
     voice.active = true;
+    voice.live_age = ++inst->live_starts;   /* live_mod: the newest voice */
+    voice.live_ok = false;
     voice.note = note;
     voice.frequency = midi_to_freq(note);
     voice.velocity = velocity;
@@ -740,6 +753,16 @@ static void render_voice(hera_instance_t *inst, HeraVoiceState &voice,
         float filterBendOctaves = vcfBendDepth[i] * pitchbendFactor;
         cutoff[i] = 7.8f * std::exp2(cutoffOctaves[i] + envDetuneOctaves +
                     lfoDetuneOctaves + keyboardDetuneOctaves + filterBendOctaves);
+    }
+
+    if (numSamples > 0) {   /* live_mod: the last sample's cutoff back in the knob's units (cutoff octaves = knob * 200/12 + resonance / 2), and its pulse width */
+        int l = numSamples - 1;
+        float octaves = cutoffOctaves[l] - resonance[l] * 0.5f + vcfEnvMod[l] * modEnvelopeIn[l] * 12 +
+                        vcfLFODetuneOctaves[l] * ampEnvelopeIn[l] + vcfKeyboardMod[l] * filterNoteFactor +
+                        vcfBendDepth[l] * pitchbendFactor;
+        voice.live_cutoff = octaves * (12.0f / 200.0f);
+        voice.live_pwm = pwmModOut[l];
+        voice.live_ok = true;
     }
 
     voice.vcf.processNextBlock(dcoOut, cutoff, resonance, numSamples);
@@ -1007,6 +1030,18 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     }
     if (strcmp(key, "octave_transpose") == 0) {
         return snprintf(buf, buf_len, "%d", inst->octave_transpose);
+    }
+    /* Modulation, live: where the newest sounding voice has its cutoff (the
+     * envelope, LFO, key follow and bend on it) and its pulse width (PWM by
+     * the LFO or envelope) now, as the vcf_cutoff and pwm_depth knobs (0..1);
+     * {} while no voice is active (release included) */
+    if (strcmp(key, "live_mod") == 0) {
+        const HeraVoiceState *nv = NULL;
+        for (int i = 0; i < MAX_VOICES; i++)
+            if (inst->voices[i].active && inst->voices[i].live_ok && (!nv || inst->voices[i].live_age > nv->live_age)) nv = &inst->voices[i];
+        if (!nv) return snprintf(buf, buf_len, "{}");
+        float c = nv->live_cutoff < 0.0f ? 0.0f : nv->live_cutoff > 1.0f ? 1.0f : nv->live_cutoff;
+        return snprintf(buf, buf_len, "{\"vcf_cutoff\":%.4f,\"pwm_depth\":%.4f}", c, nv->live_pwm);
     }
 
     /* Named parameter access via helper */
